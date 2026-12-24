@@ -45,6 +45,29 @@ export function createWardrobe(map, world, atlas, t = (s) => s) {
   }
 }
 
+function completedSteps(quest, count, t) {
+  return quest.steps.slice(0, count ?? 0).map((step, i) => ({
+    title: t(step.title ?? step.action ?? quest.title),
+    detail: t(step.text),
+    progress: step.progress,
+    count: i + 1,
+    total: quest.steps.length,
+    done: true,
+  }))
+}
+
+// Archived steps leave the HUD but remain available in the journal.
+export function taskJournal(data, world, locale) {
+  const t = (key) => translate(data, locale, key)
+  return Object.entries(data.quests ?? {})
+    .filter(([key, quest]) => quest.steps?.length && world.progress[key] > 0)
+    .map(([key, quest]) => ({
+      title: t(quest.title),
+      steps: completedSteps(quest, world.progress[key], t).reverse(),
+    }))
+    .reverse()
+}
+
 export function presentCampaign(data, campaign, map, locale, atlas) {
   const t = (key) => translate(data, locale, key)
   const quests = Object.entries(data.quests ?? {}).filter(([, q]) => q.steps?.length)
@@ -94,16 +117,7 @@ export function presentCampaign(data, campaign, map, locale, atlas) {
           progress: step?.progress,
           history: quests
             .filter(([, quest]) => !quest.archiveFlag || !campaign.world.flags[quest.archiveFlag])
-            .flatMap(([key, quest]) =>
-              quest.steps.slice(0, campaign.world.progress[key] ?? 0).map((past, i) => ({
-                title: t(past.title ?? past.action ?? quest.title),
-                detail: t(past.text),
-                progress: past.progress,
-                count: i + 1,
-                total: quest.steps.length,
-                done: true,
-              })),
-            ),
+            .flatMap(([key, quest]) => completedSteps(quest, campaign.world.progress[key], t)),
           hint: t(step?.hint),
           target: goal?.target,
           count,
@@ -137,12 +151,13 @@ export function inventoryEntries(data, world, locale) {
     .filter(([, count]) => count > 0)
     .map(([id, count]) => {
       const item = data.items?.[id] ?? data.definitions?.[id] ?? {}
+      const note = item.descriptionNotes?.find((entry) => world.flags?.[entry.flag])
       return {
         id,
         count,
         name: t(item.name ?? item.title ?? id),
         category: t(item.category ?? '随身物品'),
-        description: t(item.description),
+        description: note ? t(item.description) + t(note.text) : t(item.description),
         sprite: item.sprite,
       }
     })

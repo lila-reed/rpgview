@@ -1,9 +1,11 @@
-// A dialogue expression belongs to the speaker alone. Keep idle blinks
-// deterministic, out of saved state and staggered between actors.
+// Dialogue selects the speaker, a silent reaction selects the actor instance.
+// Keep idle blinks deterministic, out of saved state and staggered between actors.
 export function actorExpression(actor, frame, cue, now) {
   if (actor.expression) return actor.expression
   const speaker = frame.detail?.speaker
   if (!speaker) return
+  if (cue?.reaction && cue.actor === (actor.player ? 'player' : actor.id) && cue.face)
+    return cue.face
   if (cue?.speaker === speaker) return cue.face || 'calm'
   if (actor.pose) return
   let seed = 0
@@ -195,9 +197,9 @@ export function createView(game, mod, manifest, atlas) {
     if (now >= nextStep) {
       nextStep = now + 360
       const idle = entities.filter(
-        (e) => e.active && (e.gather || (!mod.cue && (e.patrol || (e.follow && !motion)))),
+        (e) => e.active && (e.gather || (!mod.cue && !e.solid && (!e.follow || !motion))),
       )
-      if (idle.length) {
+      if (idle.length || !mod.cue) {
         const before = idle.map(project)
         game.stepActors?.(!!motion)
         idle.forEach((e, i) => {
@@ -220,6 +222,7 @@ export function createView(game, mod, manifest, atlas) {
       overrides = {},
       playerSprite,
       playerExpression,
+      loopEffect,
       lighting,
       extras = [],
     } = mod.present(game.state, elapsed)
@@ -354,6 +357,7 @@ export function createView(game, mod, manifest, atlas) {
 
     hitRegions = []
     const badges = []
+    let reaction
     for (const a of actors) {
       const f = atlas[a.sprite]
       const tall = f.foot - f.top
@@ -373,6 +377,9 @@ export function createView(game, mod, manifest, atlas) {
       if (a.pool) emit('halo', { ...center, color: a.pool, radius: 86 })
       if (a.glow) emit('halo', { ...center, color: a.glow, radius: a.float ? 43 : 56 })
       const region = blit(a.sprite, p, a.facing, a.pose, alpha, actorExpression(a, f, cue, now))
+      if (cue?.reaction && cue.actor === (a.player ? 'player' : a.id) && fraction < 1) {
+        reaction = { x: p.x, y: p.y - tall, symbol: cue.reaction, fraction }
+      }
       if (a.sign) emit('sign', { ...p, ...a.sign })
       if (a.player && lighting?.pendant) {
         const at = { x: p.x, y: p.y - 45 }
@@ -423,6 +430,7 @@ export function createView(game, mod, manifest, atlas) {
         display: cue?.display ?? lighting?.display,
         fraction,
       })
+    if (reaction && cue.effect !== 'black') emit('reaction', reaction)
     const nearby = game.nearby()
     const near = nearby.find((e) => e.id === task.target) ?? nearby[0]
     for (const b of badges) {
@@ -437,7 +445,7 @@ export function createView(game, mod, manifest, atlas) {
       near && !motion
         ? (overrides[near.id]?.prompt ?? near.prompt ?? visuals.get(near.id).prompt)
         : null
-    if (prompt && !badges.some((b) => b.id === near.id && b.action)) {
+    if (!cue && prompt && !badges.some((b) => b.id === near.id && b.action)) {
       const actor = actors.find((a) => a.id === near.id)
       const sprite = atlas[actor.sprite]
       emit('badge', {
@@ -458,6 +466,7 @@ export function createView(game, mod, manifest, atlas) {
       commands,
       hero,
       camera,
+      loopEffect,
       task,
       prompt,
       near: near?.id,
