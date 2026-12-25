@@ -63,6 +63,12 @@ export function createProjection(cols, rows, halfWidth = 32, halfHeight = 16, ri
   }
 }
 
+// Wall-mounted props can sit behind the cell containing their interaction point.
+export function compareDepth(a, b) {
+  return (a.pos.y + (a.sortOffset ?? 0)) - (b.pos.y + (b.sortOffset ?? 0)) ||
+    Number(!!a.player) - Number(!!b.player)
+}
+
 export function createView(game, mod, manifest, atlas) {
   const { project, unproject } = createProjection(
     manifest.tiles[0].length,
@@ -82,12 +88,13 @@ export function createView(game, mod, manifest, atlas) {
   const walking = new Map()
   let nextStep = 0
   let stride = 0,
-    queuedDirection = -1
+    queuedDirection = -1,
+    heldDirection = -1
 
   function cancel() {
     pending = destination = null
     path = []
-    queuedDirection = -1
+    queuedDirection = heldDirection = -1
   }
 
   function interact(id) {
@@ -138,18 +145,26 @@ export function createView(game, mod, manifest, atlas) {
     pending = id
   }
 
-  function steer(dx, dy, held = false) {
-    // Sample held keys only at cell boundaries. Key-up never leaves a queued repeat.
-    if (held && (motion || queuedDirection >= 0)) return
+  function steer(dx, dy, held = false, redirect = false) {
     const dir = vectors.findIndex(([x, y]) => x === dx && y === dy)
-    if (dir !== -1) {
+    // A held sample lives for one frame, including the frame a step ends.
+    if (held) {
+      heldDirection = dir
+      return
+    }
+    if (dir !== -1 && (!redirect || queuedDirection >= 0)) {
       cancel()
       queuedDirection = dir
     }
   }
 
   function update(now, running) {
+    const repeat = heldDirection
+    heldDirection = -1
+    let start = now
     if (motion && now >= motion.end) {
+      // Keep the stride in phase across normal frame jitter, never catch up after a pause.
+      start = Math.max(motion.end, now - 32)
       events.push(motion.event ?? { sound: 'step' })
       const stop = motion.event
       motion = null
@@ -160,8 +175,8 @@ export function createView(game, mod, manifest, atlas) {
     }
     // Pause a click route for dialogue at a waypoint and resume it on dismissal.
     if (motion || (mod.cue && !mod.cue.allowMove)) return
-    if (queuedDirection >= 0 || path.length) {
-      const dir = queuedDirection >= 0 ? queuedDirection : path.shift()
+    if (queuedDirection >= 0 || repeat >= 0 || path.length) {
+      const dir = queuedDirection >= 0 ? queuedDirection : repeat >= 0 ? repeat : path.shift()
       queuedDirection = -1
       const from = project(player)
       const followers = new Map(
@@ -169,6 +184,12 @@ export function createView(game, mod, manifest, atlas) {
       )
       const pursuingGoal = pending && mod.present(game.state).task.target === pending
       const result = game.move(dir)
+      // Scripted movement owns the animation and invalidates the remaining click route.
+      if (mod.origins?.player || (mod.cue?.actor === 'player' && mod.origin)) {
+        cancel()
+        if (result.event) events.push(result.event)
+        return
+      }
       // A proximity trigger may already have satisfied a click-to-interact goal.
       if (pursuingGoal && mod.cue && mod.present(game.state).task.target !== pending) cancel()
       if (!result.ok) {
@@ -180,8 +201,8 @@ export function createView(game, mod, manifest, atlas) {
         from,
         to: project(player),
         followers,
-        start: now,
-        end: now + duration,
+        start,
+        end: start + duration,
         duration,
         event: result.event,
       }
@@ -222,6 +243,7 @@ export function createView(game, mod, manifest, atlas) {
       overrides = {},
       playerSprite,
       playerExpression,
+      hidePlayer,
       loopEffect,
       lighting,
       extras = [],
@@ -280,19 +302,22 @@ export function createView(game, mod, manifest, atlas) {
               : overrides[e.id]?.pose,
       }))
     for (const extra of extras) actors.push({ ...extra, pos: project(extra) })
-    actors.push({
-      sprite: playerSprite ?? mod.wardrobe?.current ?? manifest.player.sprite,
-      facing: player.facing,
-      player: true,
-      expression: playerExpression ?? manifest.player.expression,
-      pos: hero,
-      pose: moving('player')
-        ? stridePose(cue.playerStrideMs ?? cue.strideMs)
-        : stridePhase > 0.35
-          ? 1 + stride
-          : 0,
-    })
-    actors.sort((a, b) => a.pos.y - b.pos.y || Number(!!a.player) - Number(!!b.player))
+    for (const layer of manifest.foreground ?? [])
+      actors.push({ ...layer, noShadow: true, foreground: true, pos: project(layer) })
+    if (!hidePlayer)
+      actors.push({
+        sprite: playerSprite ?? mod.wardrobe?.current ?? manifest.player.sprite,
+        facing: player.facing,
+        player: true,
+        expression: playerExpression ?? manifest.player.expression,
+        pos: hero,
+        pose: moving('player')
+          ? stridePose(cue.playerStrideMs ?? cue.strideMs)
+          : stridePhase > 0.35
+            ? 1 + stride
+            : 0,
+      })
+    actors.sort(compareDepth)
 
     const subject = cue?.camera && actors.find((a) => a.id === cue.actor)
     let camera = hero
@@ -350,7 +375,7 @@ export function createView(game, mod, manifest, atlas) {
     }
     const hovered = cursor && hit(cursor, opaque)
     const cell = cursor && unproject(cursor)
-    if ((!cue || cue.allowMove) && cell && !hovered && game.passable(cell.x, cell.y))
+    if (!hidePlayer && (!cue || cue.allowMove) && cell && !hovered && game.passable(cell.x, cell.y))
       emit('tile', { ...project(cell), color: '#fff9c3' })
     if (destination && (!cue || cue.allowMove))
       emit('tile', { ...project(destination), color: '#72ffef' })
@@ -365,7 +390,8 @@ export function createView(game, mod, manifest, atlas) {
       const p = { x: a.pos.x, y: a.pos.y - 4 * wave }
       const inFront =
         !a.player &&
-        p.y > hero.y &&
+        !a.foreground &&
+        p.y + (a.sortOffset ?? 0) > hero.y &&
         p.y - hero.y < tall + 4 &&
         Math.abs(p.x - hero.x) < f.width * 0.33 &&
         !a.character &&
@@ -421,6 +447,23 @@ export function createView(game, mod, manifest, atlas) {
           selected: a.id === hovered,
         })
       }
+    }
+    if (lighting?.aura && !hidePlayer) {
+      emit('aura', { x: hero.x, y: hero.y - 46, color: lighting.aura, phase: now / 410 })
+    }
+    if (cue?.trail) {
+      const target = actors.find((a) => a.id === cue.trail.to)
+      if (target)
+        emit('trail', {
+          x: hero.x,
+          y: hero.y - 46,
+          dx: target.pos.x - hero.x,
+          dy: target.pos.y - hero.y,
+          fraction,
+          spread: cue.trail.spread ?? 0,
+          color: cue.trail.color,
+          length: cue.trail.length,
+        })
     }
     if (lighting || cue?.effect || cue?.display)
       emit('atmosphere', {
