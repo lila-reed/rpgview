@@ -125,6 +125,7 @@ export function presentCampaign(data, campaign, map, locale, atlas) {
           done: count === q.steps.length,
           hidden: !!q.hideWhenDone && count === q.steps.length,
           detail: t(step?.text ?? q.done ?? '任务已完成'),
+          ...result.task,
         },
       }
     },

@@ -159,6 +159,7 @@ export function createView(game, mod, manifest, atlas) {
   }
 
   function update(now, running) {
+    if (mod.cue?.cancelRoute) cancel()
     const repeat = heldDirection
     heldDirection = -1
     let start = now
@@ -226,13 +227,17 @@ export function createView(game, mod, manifest, atlas) {
         idle.forEach((e, i) => {
           const from = before[i],
             end = project(e)
-          if (from.x !== end.x || from.y !== end.y) walking.set(e.id, { from, start: now })
+          if (from.x !== end.x || from.y !== end.y) {
+            const duration = visuals.get(e.id)?.stepMs ?? 300
+            walking.set(e.id, { from, start: now, duration, actor: e, x: e.x, y: e.y })
+          }
         })
       }
     }
     for (const [id, step] of walking)
       if (
-        now - step.start >= 300 ||
+        now - step.start >= step.duration ||
+        !step.actor.active || step.actor.x !== step.x || step.actor.y !== step.y ||
         motion?.followers.has(id) ||
         mod.cue?.actor === id ||
         mod.origins?.[id]
@@ -246,6 +251,7 @@ export function createView(game, mod, manifest, atlas) {
       hidePlayer,
       loopEffect,
       lighting,
+      trail = mod.cue?.trail,
       extras = [],
     } = mod.present(game.state, elapsed)
     const cue = mod.cue
@@ -264,7 +270,7 @@ export function createView(game, mod, manifest, atlas) {
       const walk = walking.get(id)
       if (walk) {
         const p = project(actor),
-          f = (now - walk.start) / 300
+          f = (now - walk.start) / walk.duration
         return {
           x: walk.from.x + (p.x - walk.from.x) * f,
           y: walk.from.y + (p.y - walk.from.y) * f,
@@ -296,7 +302,7 @@ export function createView(game, mod, manifest, atlas) {
         pose: moving(e.id)
           ? stridePose(cue.strideMs)
           : walking.has(e.id)
-            ? 1 + (Math.floor((now - walking.get(e.id).start) / 150) % 2)
+            ? 1 + Math.floor(((now - walking.get(e.id).start) * 2) / walking.get(e.id).duration)
             : e.follow && stridePhase > 0.35
               ? 1 + stride
               : overrides[e.id]?.pose,
@@ -451,8 +457,8 @@ export function createView(game, mod, manifest, atlas) {
     if (lighting?.aura && !hidePlayer) {
       emit('aura', { x: hero.x, y: hero.y - 46, color: lighting.aura, phase: now / 410 })
     }
-    if (cue?.trail) {
-      const target = actors.find((a) => a.id === cue.trail.to)
+    if (trail) {
+      const target = actors.find((a) => a.id === trail.to)
       if (target)
         emit('trail', {
           x: hero.x,
@@ -460,9 +466,9 @@ export function createView(game, mod, manifest, atlas) {
           dx: target.pos.x - hero.x,
           dy: target.pos.y - hero.y,
           fraction,
-          spread: cue.trail.spread ?? 0,
-          color: cue.trail.color,
-          length: cue.trail.length,
+          spread: trail.spread ?? 0,
+          color: trail.color,
+          length: trail.length,
         })
     }
     if (lighting || cue?.effect || cue?.display)
