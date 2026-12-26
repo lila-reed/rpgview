@@ -69,6 +69,16 @@ export function compareDepth(a, b) {
     Number(!!a.player) - Number(!!b.player)
 }
 
+// Fade a building as the focus passes behind its near corner. Both the game
+// and the editor supply projected coordinates, including partial steps.
+export function foregroundOpacity(layer, frame, focus) {
+  if (!layer.fadeBehind || !frame) return 1
+  const overlap = frame.width / 2 - Math.abs(layer.pos.x - focus.x)
+  const depth = layer.pos.y + (layer.sortOffset ?? 0) - focus.y
+  const amount = Math.max(0, Math.min(1, overlap / 64, depth / 30, (frame.foot - frame.top - depth) / 48))
+  return 1 - amount * 0.72
+}
+
 export function createView(game, mod, manifest, atlas) {
   const { project, unproject } = createProjection(
     manifest.tiles[0].length,
@@ -86,6 +96,7 @@ export function createView(game, mod, manifest, atlas) {
     pending = null,
     hitRegions = []
   const walking = new Map()
+  const detours = new WeakMap()
   let nextStep = 0
   let stride = 0,
     queuedDirection = -1,
@@ -141,7 +152,7 @@ export function createView(game, mod, manifest, atlas) {
       return
     }
     path = route
-    destination = target
+    destination = { x: target.x, y: target.y }
     pending = id
   }
 
@@ -176,6 +187,15 @@ export function createView(game, mod, manifest, atlas) {
     }
     // Pause a click route for dialogue at a waypoint and resume it on dismissal.
     if (motion || (mod.cue && !mod.cue.allowMove)) return
+    // Re-plan only between steps. A walking target may have turned a corner,
+    // or a scripted prop may have closed the next passage during dialogue.
+    if (destination && repeat < 0 && queuedDirection < 0) {
+      const target = pending && entities.find((e) => e.id === pending)
+      if (pending && !target?.active) return cancel()
+      if ((target && (target.x !== destination.x || target.y !== destination.y)) ||
+          (path.length && !game.stepFrom(player, path[0])))
+        navigate(pending, destination)
+    }
     if (queuedDirection >= 0 || repeat >= 0 || path.length) {
       const dir = queuedDirection >= 0 ? queuedDirection : repeat >= 0 ? repeat : path.shift()
       queuedDirection = -1
@@ -183,7 +203,8 @@ export function createView(game, mod, manifest, atlas) {
       const followers = new Map(
         entities.filter((e) => e.active && e.follow).map((e) => [e.id, project(e)]),
       )
-      const pursuingGoal = pending && mod.present(game.state).task.target === pending
+      const task = destination && mod.present(game.state).task
+      const pursuingGoal = pending && task?.target === pending
       const result = game.move(dir)
       // Scripted movement owns the animation and invalidates the remaining click route.
       if (mod.origins?.player || (mod.cue?.actor === 'player' && mod.origin)) {
@@ -197,7 +218,14 @@ export function createView(game, mod, manifest, atlas) {
         cancel()
         return
       }
-      const duration = (dir % 2 === 0 ? 210 : 155) * (running ? 0.54 : 1)
+      for (const e of entities) {
+        const before = followers.get(e.id)
+        if (!before) continue
+        const after = project(e)
+        if (before.x === after.x && before.y === after.y) followers.delete(e.id)
+      }
+      // A time-sensitive task can offer the same sprint to touch players.
+      const duration = (dir % 2 === 0 ? 210 : 155) * (running || task?.runOnClick ? 0.54 : 1)
       motion = {
         from,
         to: project(player),
@@ -209,7 +237,10 @@ export function createView(game, mod, manifest, atlas) {
       }
       stride = 1 - stride
     } else {
-      if (pending) interact(pending === true ? undefined : pending)
+      // Proximity objectives (e.g. intercepting a moving actor) can have a
+      // navigation marker without a separate interaction at the destination.
+      if (pending && (!destination || game.canInteract(entities.find((e) => e.id === pending))))
+        interact(pending === true ? undefined : pending)
       pending = destination = null
     }
   }
@@ -219,7 +250,7 @@ export function createView(game, mod, manifest, atlas) {
     if (now >= nextStep) {
       nextStep = now + 360
       const idle = entities.filter(
-        (e) => e.active && (e.gather || (!mod.cue && !e.solid && (!e.follow || !motion))),
+        (e) => e.active && (e.gather || (!mod.cue && (!e.solid || e.patrol) && (!e.follow || !motion))),
       )
       if (idle.length || !mod.cue) {
         const before = idle.map(project)
@@ -255,9 +286,14 @@ export function createView(game, mod, manifest, atlas) {
       extras = [],
     } = mod.present(game.state, elapsed)
     const cue = mod.cue
-    const fraction = Math.min(1, elapsed / (cue?.ms || 1))
+    const fraction = Math.max(0, Math.min(1, elapsed / (cue?.ms || 1)))
+    // Actors can share an entrance without being painted on top of one
+    // another. They still reach their authored marks at the same cue end.
+    const delay = (id) => cue?.entrances?.[id] ?? 0
     const origin = (id) => mod.origins?.[id] ?? (cue?.actor === id ? mod.origin : null)
     const moving = (id) => origin(id) && fraction < 1
+    const heading = new Map()
+    let movingIds
     const animated = (id, actor) => {
       const follower = motion?.followers.get(id)
       if (follower) {
@@ -278,12 +314,31 @@ export function createView(game, mod, manifest, atlas) {
       }
       if (!moving(id)) return project(actor)
       const from = origin(id)
+      const wait = delay(id)
+      const t = wait ? Math.max(0, (elapsed - wait) / Math.max(1, cue.ms - wait)) : fraction
+      if (id === 'player' || visuals.get(id)?.character) {
+        if (!detours.has(from)) {
+          if (!movingIds) {
+            movingIds = new Set(Object.keys(mod.origins ?? {}))
+            if (mod.origin) movingIds.add(cue.actor)
+          }
+          detours.set(from, game.detour(from, actor, movingIds))
+        }
+        const points = detours.get(from)
+        if (points) {
+          const step = t * (points.length - 1)
+          const i = Math.floor(step)
+          const a = points[i], b = points[i + 1]
+          heading.set(id, b.dir)
+          return project({ x: a.x + (b.x - a.x) * (step - i), y: a.y + (b.y - a.y) * (step - i) })
+        }
+      }
       return project({
-        x: from.x + (actor.x - from.x) * fraction,
-        y: from.y + (actor.y - from.y) * fraction,
+        x: from.x + (actor.x - from.x) * t,
+        y: from.y + (actor.y - from.y) * t,
       })
     }
-    const stridePose = (period = 125) => 1 + (Math.floor(elapsed / period) % 2)
+    const stridePose = (period = 125, wait = 0) => 1 + (Math.floor(Math.max(0, elapsed - wait) / period) % 2)
     const progress = motion ? (now - motion.start) / motion.duration : 0
     const stridePhase = Math.sin(progress * Math.PI)
     const hero = motion
@@ -293,17 +348,19 @@ export function createView(game, mod, manifest, atlas) {
         }
       : animated('player', player)
     const actors = entities
-      .filter((e) => e.active)
+      .filter((e) => e.active && (!delay(e.id) || elapsed >= delay(e.id)))
       .map((e) => ({
         ...visuals.get(e.id),
         ...e,
         ...overrides[e.id],
+        entity: e,
         pos: animated(e.id, e),
+        facing: heading.get(e.id) ?? overrides[e.id]?.facing ?? e.facing,
         pose: moving(e.id)
-          ? stridePose(cue.strideMs)
+          ? stridePose(cue.strideMs, delay(e.id))
           : walking.has(e.id)
             ? 1 + Math.floor(((now - walking.get(e.id).start) * 2) / walking.get(e.id).duration)
-            : e.follow && stridePhase > 0.35
+            : motion?.followers.has(e.id) && stridePhase > 0.35
               ? 1 + stride
               : overrides[e.id]?.pose,
       }))
@@ -313,7 +370,7 @@ export function createView(game, mod, manifest, atlas) {
     if (!hidePlayer)
       actors.push({
         sprite: playerSprite ?? mod.wardrobe?.current ?? manifest.player.sprite,
-        facing: player.facing,
+        facing: heading.get('player') ?? player.facing,
         player: true,
         expression: playerExpression ?? manifest.player.expression,
         pos: hero,
@@ -403,7 +460,7 @@ export function createView(game, mod, manifest, atlas) {
         !a.character &&
         !a.follow &&
         !a.prompt
-      const alpha = inFront ? 0.43 : 1
+      const alpha = a.foreground ? foregroundOpacity(a, f, hero) : inFront ? 0.43 : 1
       const center = { x: p.x, y: p.y - tall * 0.66 }
       if (a.light) emit('halo', { ...a.light, x: p.x + a.light.x, y: p.y + a.light.y })
       if (a.pool) emit('halo', { ...center, color: a.pool, radius: 86 })
@@ -430,7 +487,9 @@ export function createView(game, mod, manifest, atlas) {
         emit('halo', { ...point, radius })
         emit('spark', { ...point, radius: 3 })
       }
-      if (a.prompt && !cue) hitRegions.push({ ...region, id: a.id })
+      const interactive = !cue && a.prompt && a.entity &&
+        ((a.marker && a.id === task.target) || game.canInteract(a.entity))
+      if (interactive) hitRegions.push({ ...region, id: a.id })
       if (a.glow) {
         emit('halo', { ...center, color: a.glow, radius: 24 })
         for (let i = 0; i < 4; i++) {
@@ -443,13 +502,15 @@ export function createView(game, mod, manifest, atlas) {
           })
         }
       }
-      if (!cue && (a.marker || a.player || (hovered && a.id === hovered))) {
+      if (!cue && (a.marker || a.player || (interactive && a.id === hovered))) {
         badges.push({
           op: 'badge',
           x: p.x,
           y: a.pos.y - tall - 13 + (a.marker ? 0 : 2 * Math.sin(now * 0.004)),
-          id: a.id,
+          aimY: p.y - tall / 2,
+          id: interactive ? a.id : undefined,
           text: a.player ? 'player' : a.marker || '•',
+          optional: !!a.optional,
           selected: a.id === hovered,
         })
       }
@@ -500,6 +561,7 @@ export function createView(game, mod, manifest, atlas) {
       emit('badge', {
         x: actor.pos.x,
         y: actor.pos.y - sprite.foot + sprite.top - 4,
+        aimY: actor.pos.y - (sprite.foot - sprite.top) / 2,
         id: near.id,
         key: 'F',
         action: prompt,
